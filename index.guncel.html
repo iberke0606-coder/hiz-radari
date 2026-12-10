@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Hız Radarı</title>
+<style>
+:root{--bg:#0d1014;--panel:#161b22;--ink:#e8edf2;--mut:#8b96a3;--acc:#ffd400;--ok:#2fd27a;--bad:#ff3b3b;--line:#2a313b}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 -apple-system,system-ui,"Segoe UI",Roboto,sans-serif}
+body{padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:18px 0 8px}
+.wrap{max-width:1100px;margin:0 auto;padding:12px}
+.mut{color:var(--mut);font-size:14px}
+#stage{position:relative;width:100%;background:#000;border-radius:10px;overflow:hidden;display:none}
+#stage video,#stage canvas{position:absolute;inset:0;width:100%;height:100%}
+#stage video{object-fit:fill}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+label{display:flex;flex-direction:column;gap:4px;font-size:14px;color:var(--mut)}
+input,select{font-size:16px;padding:10px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--ink)}
+button{font-size:16px;min-height:44px;padding:0 18px;border-radius:10px;border:0;background:var(--acc);color:#111;font-weight:700}
+button.sec{background:var(--panel);color:var(--ink);border:1px solid var(--line)}
+button:disabled{opacity:.4}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:10px 0}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:10px 0}
+.stat{background:var(--panel);border-radius:10px;padding:10px}
+.stat b{display:block;font-size:22px}.stat span{font-size:12px;color:var(--mut)}
+.level{background:var(--panel);border-radius:10px;padding:10px 12px;font-variant-numeric:tabular-nums}
+.good{color:var(--ok)}.warn{color:var(--acc)}.bad{color:var(--bad)}
+table{width:100%;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}
+th,td{text-align:right;padding:6px 8px;border-bottom:1px solid var(--line)}th:first-child,td:first-child{text-align:left}
+#msg{white-space:pre-wrap}
+@media(max-width:600px){.stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>🚦 Hız Radarı</h1>
+  <div class="mut">Tek kamera ile hız ölçümü · tüm işlem telefonda yapılır, görüntü hiçbir yere gönderilmez.</div>
+
+  <div id="setup">
+    <h2>1. Ayarlar</h2>
+    <div class="grid">
+      <label>Lensin yerden yüksekliği (m)<input id="h" type="number" step="0.05" value="2.0"></label>
+      <label>Yatay görüş açısı (°)<input id="fov" type="number" step="0.5" value="65"></label>
+      <label>Hız sınırı (km/sa)<input id="limit" type="number" step="5" value="90"></label>
+      <label>Ölçüm: en yakın (m)<input id="zmin" type="number" step="1" value="5"></label>
+      <label>Ölçüm: en uzak (m)<input id="zmax" type="number" step="1" value="25"></label>
+      <label>Eğim (°) – sadece sensör yoksa<input id="pitch" type="number" step="0.1" value="0"></label>
+    </div>
+    <p class="mut">Görüş açısı: camera.json'daki <code>hfov_deg</code> değerini yaz (iPhone 12 ana kamera için yaklaşık 65°).
+      Telefonu <b>yatay</b> tut ve tripoda sabitle.</p>
+    <div class="row"><button id="start">📷 Kamerayı ve sensörü aç</button></div>
+  </div>
+
+  <div id="stage"><video id="vid" playsinline muted autoplay></video><canvas id="cv"></canvas></div>
+
+  <div id="run" style="display:none">
+    <div class="row">
+      <div class="level" id="level">Sensör bekleniyor…</div>
+      <button id="lock">🔒 Eğimi kilitle ve ölçmeye başla</button>
+      <button id="pause" class="sec" disabled>⏸ Durdur</button>
+      <button id="csv" class="sec">⬇ CSV</button>
+    </div>
+    <div class="stats">
+      <div class="stat"><b id="sN">0</b><span>ölçülen araç</span></div>
+      <div class="stat"><b id="sAvg">–</b><span>ortalama km/sa</span></div>
+      <div class="stat"><b id="sOver">0</b><span>sınır üstü</span></div>
+      <div class="stat"><b id="sCar">–</b><span>kontrol: araç yüksekliği (m)</span></div>
+    </div>
+    <div class="mut" id="fps"></div>
+    <table><thead><tr><th>Araç</th><th>Hız (km/sa)</th><th>Saat</th><th>Mesafe (m)</th></tr></thead><tbody id="tb"></tbody></table>
+  </div>
+  <p class="mut" id="msg"></p>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+
+<script id="geo">
+/* ---------- Geometri (test edilebilir, DOM yok) ----------
+   Kamera koordinati: x saga, y asagi, z ileri (optik eksen).
+   d: yercekimi (asagi) yonu, kamera koordinatinda, birim vektor.
+   Zemin: kameradan h metre asagida, d'ye dik duzlem. */
+const Geo = (() => {
+  const dot = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+  const sub = (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
+  const mul = (a, s) => [a[0]*s, a[1]*s, a[2]*s];
+  const cross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+  const norm = a => { const n = Math.hypot(...a); return mul(a, 1/n); };
+
+  // Cihaz ivmesi (accelerationIncludingGravity) + ekran yonu -> kamera koordinatinda asagi yonu
+  function camDown(ax, ay, az, angleDeg) {
+    const a = angleDeg * Math.PI / 180, c = Math.cos(a), s = Math.sin(a);
+    const xs = ax*c - ay*s, ys = ax*s + ay*c;            // ekran eksenleri (sag, yukari)
+    let v = norm([xs, -ys, -az]);                         // kamera: x sag, y asagi, z arka kameranin baktigi yon
+    if (v[1] < 0) v = mul(v, -1);                         // isaret farki (iOS/Android) -> goruntu asagisi = yercekimi
+    return v;
+  }
+  function angles(d) {                                     // derece: egim (asagi +), yana yatma
+    return { pitch: Math.asin(Math.max(-1, Math.min(1, d[2]))) * 180/Math.PI,
+             roll: Math.atan2(d[0], d[1]) * 180/Math.PI };
+  }
+  function model(d, h, f, cx, cy) {
+    const e2 = norm(sub([0,0,1], mul(d, d[2])));            // zeminde ileri
+    const e1 = cross(e2, d);                                 // zeminde yana
+    const ray = (u, v) => [(u-cx)/f, (v-cy)/f, 1];
+    function toGround(u, v) {                                // piksel -> zemin [yan, ileri] (m)
+      const r = ray(u, v), den = dot(r, d);
+      if (den <= 1e-6) return null;
+      const P = mul(r, h/den);
+      return [dot(P, e1), dot(P, e2)];
+    }
+    function toImage(X, Y) {                                 // zemin -> piksel
+      const P = [X*e1[0]+Y*e2[0]+h*d[0], X*e1[1]+Y*e2[1]+h*d[1], X*e1[2]+Y*e2[2]+h*d[2]];
+      if (P[2] < 0.05) return null;
+      return [f*P[0]/P[2] + cx, f*P[1]/P[2] + cy];
+    }
+    function objHeight(foot, top) {                          // ayak zeminde, ust nokta ayni dikeyde
+      const r0 = ray(foot[0], foot[1]), den = dot(r0, d);
+      if (den <= 1e-6) return NaN;
+      const P = mul(r0, h/den), up = mul(d, -1), r = norm(ray(top[0], top[1]));
+      // P + s*up ile q*r dogrulari arasindaki en yakin noktalar
+      const a = 1, b = dot(up, r), c = 1, w = P, dd = dot(up, w), e = dot(r, w);
+      const den2 = a*c - b*b; if (Math.abs(den2) < 1e-9) return NaN;
+      return (b*e - c*dd) / den2;
+    }
+    return { toGround, toImage, objHeight };
+  }
+  function fitSpeed(s) {                                     // s: [[t, X, Y]] -> m/s
+    const n = s.length, mt = s.reduce((a, p) => a + p[0], 0)/n;
+    let vx = 0, vy = 0, tt = 0;
+    const mx = s.reduce((a, p) => a + p[1], 0)/n, my = s.reduce((a, p) => a + p[2], 0)/n;
+    for (const p of s) { const dt = p[0]-mt; tt += dt*dt; vx += dt*(p[1]-mx); vy += dt*(p[2]-my); }
+    return tt > 0 ? Math.hypot(vx/tt, vy/tt) : 0;
+  }
+  function iou(a, b) {
+    const x1 = Math.max(a[0], b[0]), y1 = Math.max(a[1], b[1]);
+    const x2 = Math.min(a[0]+a[2], b[0]+b[2]), y2 = Math.min(a[1]+a[3], b[1]+b[3]);
+    const i = Math.max(0, x2-x1) * Math.max(0, y2-y1);
+    return i / (a[2]*a[3] + b[2]*b[3] - i + 1e-9);
+  }
+  return { camDown, angles, model, fitSpeed, iou };
+})();
+if (typeof module !== "undefined") module.exports = Geo;
+</script>
+
+<script>
+{
+const $ = id => document.getElementById(id);
+const vid = $("vid"), cv = $("cv"), ctx = cv.getContext("2d");
+const VEH = new Set(["car", "truck", "bus", "motorcycle"]);
+const S = { acc: [], down: null, locked: false, running: false, net: null, g: null, tracks: new Map(),
+            nextId: 1, done: [], heights: [], frames: 0, t0: 0 };
+
+// ayarlari hatirla
+for (const k of ["h", "fov", "limit", "zmin", "zmax", "pitch"]) {
+  try { const v = localStorage.getItem("radar_" + k); if (v) $(k).value = v; } catch (e) {}
+  $(k).addEventListener("change", () => { try { localStorage.setItem("radar_" + k, $(k).value); } catch (e) {} });
+}
+const P = () => ({ h: +$("h").value, fov: +$("fov").value, limit: +$("limit").value,
+                   zmin: +$("zmin").value, zmax: +$("zmax").value, pitch: +$("pitch").value });
+let sensorOk = false;
+const say = t => $("msg").textContent = t;
+
+// ---------- sensor
+function onMotion(e) {
+  const g = e.accelerationIncludingGravity;
+  if (!g || g.x == null) return;
+  const ang = (screen.orientation && screen.orientation.angle != null) ? screen.orientation.angle : (window.orientation || 0);
+  S.acc.push(Geo.camDown(g.x, g.y, g.z, ang));
+  if (S.acc.length > 90) S.acc.shift();                   // ~1.5 sn ortalama
+  if (!S.locked) {
+    const m = [0, 1, 2].map(i => S.acc.reduce((a, v) => a + v[i], 0) / S.acc.length);
+    const n = Math.hypot(...m); S.down = m.map(x => x / n);
+    const a = Geo.angles(S.down);
+    const steady = S.acc.length > 30 && Math.max(...S.acc.map(v => Math.hypot(v[0]-S.down[0], v[1]-S.down[1], v[2]-S.down[2]))) < 0.01;
+    $("level").innerHTML = `Eğim <b>${a.pitch.toFixed(1)}°</b> · yana yatma <b class="${Math.abs(a.roll) < 2 ? "good" : "warn"}">${a.roll.toFixed(1)}°</b> · ` +
+      (steady ? '<span class="good">sabit ✔</span>' : '<span class="warn">telefon oynuyor…</span>');
+  }
+}
+
+$("start").onclick = async () => {
+  try {
+    try {                                                       // iOS: kullanici izni gerekir
+      const r = (typeof DeviceMotionEvent !== "undefined" && DeviceMotionEvent.requestPermission)
+        ? await DeviceMotionEvent.requestPermission() : "granted";
+      sensorOk = r === "granted";
+    } catch (e) { sensorOk = false; }
+    if (sensorOk) window.addEventListener("devicemotion", onMotion);
+    else $("level").innerHTML = `<span class="warn">Hareket sensörü yok/izin verilmedi → elle girilen eğim kullanılacak (${P().pitch}°).</span>`;
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: false,
+      video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
+    vid.srcObject = stream; await vid.play();
+    $("setup").style.display = "none"; $("stage").style.display = "block"; $("run").style.display = "block";
+    sizeStage();
+    say("Model yükleniyor (ilk açılışta birkaç saniye)…");
+    S.net = await cocoSsd.load({ base: "lite_mobilenet_v2" });
+    say("Hazır. Telefonu tripoda sabitle, 'sabit ✔' görünce eğimi kilitle.");
+    try { await navigator.wakeLock.request("screen"); } catch (e) {}
+    loop();
+  } catch (err) {
+    say("Başlatılamadı: " + err.message + "\nSite https ile açılmalı; kamera ve hareket izinlerini ver.");
+  }
+};
+
+function sizeStage() {
+  const w = vid.videoWidth || 1280, h = vid.videoHeight || 720;
+  $("stage").style.aspectRatio = `${w} / ${h}`;
+  cv.width = w; cv.height = h;
+}
+vid.addEventListener("resize", sizeStage);
+window.addEventListener("orientationchange", () => setTimeout(sizeStage, 500));
+
+$("lock").onclick = () => {
+  if (!sensorOk || !S.down) {                               // sensor yoksa: elle egim, yana yatma 0
+    const r = P().pitch * Math.PI / 180;
+    S.down = [0, Math.cos(r), Math.sin(r)];
+    if (sensorOk) say("Sensör verisi gelmedi; elle girilen eğim kullanıldı. (iPhone: Ayarlar → Safari → Hareket ve Yön Erişimi)");
+  }
+  S.locked = true;
+  const p = P(), W = cv.width, H = cv.height;
+  const f = (Math.max(W, H) / 2) / Math.tan(p.fov * Math.PI / 360);   // yatay gorus acisi uzun kenara gore
+  S.g = Geo.model(S.down, p.h, f, W / 2, H / 2);
+  const a = Geo.angles(S.down);
+  $("level").innerHTML = `🔒 Eğim <b>${a.pitch.toFixed(2)}°</b> · yana yatma <b>${a.roll.toFixed(2)}°</b> · f ${f.toFixed(0)} px`;
+  S.running = true; S.t0 = performance.now();
+  $("lock").disabled = true; $("pause").disabled = false;
+  say("Ölçüm başladı. Araç sarı çizgiler arasından geçince hızı, çıkışta bir kez hesaplanır.");
+};
+$("pause").onclick = () => {
+  S.running = !S.running;
+  $("pause").textContent = S.running ? "⏸ Durdur" : "▶ Devam";
+};
+$("csv").onclick = () => {
+  const rows = [["arac_id", "hiz_kmh", "saat", "mesafe_m", "sinir_asimi"],
+    ...S.done.map(r => [r.id, r.v.toFixed(1), r.clock, r.dist.toFixed(1), r.v > P().limit ? "EVET" : "hayir"])];
+  const blob = new Blob([rows.map(r => r.join(",")).join("\n")], { type: "text/csv" });
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "hizlar.csv"; a.click();
+};
+
+// ---------- takip ve hiz
+const SHOW_FINAL_S = 3;     // kesinlesen hiz kutuda kac saniye kalsin
+const MIN_DIST_M = 3;       // olcum icin bolgede en az bu kadar yol gitmeli
+const MOVE_M = 0.8;         // bundan az yer degistiren arac "hareketsiz" sayilir (park)
+
+function track(dets, t) {
+  const used = new Set(), p = P(), W = cv.width, H = cv.height;
+  const pairs = [];
+  for (const [id, tr] of S.tracks) dets.forEach((d, j) => { const o = Geo.iou(tr.box, d.bbox); if (o > 0.2) pairs.push([o, id, j]); });
+  pairs.sort((a, b) => b[0] - a[0]);
+  const assigned = new Map();
+  for (const [o, id, j] of pairs) if (!assigned.has(id) && !used.has(j)) { assigned.set(id, j); used.add(j); }
+  dets.forEach((d, j) => { if (!used.has(j)) { S.tracks.set(S.nextId, { box: d.bbox, s: [], miss: 0, h: [], out: 0 }); assigned.set(S.nextId++, j); } });
+  for (const [id, tr] of S.tracks) {
+    if (!assigned.has(id)) {                               // arac kayboldu
+      if (++tr.miss > 8) { if (tr.final == null) finalize(id, tr, t); S.tracks.delete(id); }
+      continue;
+    }
+    const d = dets[assigned.get(id)]; tr.box = d.bbox; tr.miss = 0;
+    const [x, y, w, h] = d.bbox, foot = [x + w/2, y + h];
+    const edge = x < 3 || y < 3 || x + w > W - 3 || y + h > H - 3;
+    const gp = S.g && !edge ? S.g.toGround(foot[0], foot[1]) : null;
+    tr.inZone = !!gp && gp[1] >= p.zmin && gp[1] <= p.zmax;
+    if (!S.running || tr.final != null) continue;          // bu arac zaten olculdu
+    if (tr.inZone) {
+      tr.out = 0;
+      tr.s.push([t, gp[0], gp[1]]);
+      const hh = S.g.objHeight(foot, [x + w/2, y]); if (isFinite(hh) && hh > 0) tr.h.push(hh);
+      const a = tr.s[0];
+      tr.moved = Math.hypot(gp[0] - a[1], gp[1] - a[2]) > MOVE_M;
+    } else if (tr.s.length && ++tr.out >= 2) {             // bolgeden cikti -> TEK olcum
+      finalize(id, tr, t);
+    }
+  }
+}
+function finalize(id, tr, t) {
+  const s = tr.s, a = s[0], b = s[s.length - 1];
+  const dist = s.length ? Math.hypot(b[1] - a[1], b[2] - a[2]) : 0;
+  const dur = s.length ? b[0] - a[0] : 0;
+  if (s.length < 6 || dist < MIN_DIST_M || dur < 0.25) { tr.final = -1; return; }   // gecersiz / park
+  const v = Geo.fitSpeed(s) * 3.6;                         // bolgedeki TUM noktalar -> tek hiz
+  tr.final = v; tr.finalAt = t;
+  S.done.unshift({ id, v, dist, clock: new Date().toLocaleTimeString("tr-TR") });
+  if (tr.h.length >= 3) S.heights.push(tr.h.sort((p, q) => p - q)[tr.h.length >> 1]);
+  render();
+}
+function render() {
+  const lim = P().limit, v = S.done.map(r => r.v);
+  $("sN").textContent = v.length;
+  $("sAvg").textContent = v.length ? (v.reduce((a, b) => a + b, 0) / v.length).toFixed(1) : "–";
+  $("sOver").textContent = v.filter(x => x > lim).length;
+  if (S.heights.length) {
+    const m = [...S.heights].sort((a, b) => a - b)[S.heights.length >> 1];
+    $("sCar").innerHTML = `<span class="${m > 1.25 && m < 1.85 ? "good" : "bad"}">${m.toFixed(2)}</span>`;
+  }
+  $("tb").innerHTML = S.done.slice(0, 50).map(r =>
+    `<tr><td>#${r.id}</td><td class="${r.v > lim ? "bad" : ""}">${r.v.toFixed(1)}</td><td>${r.clock}</td><td>${r.dist.toFixed(1)}</td></tr>`).join("");
+}
+
+// ---------- cizim
+function drawZone() {
+  if (!S.g) return;
+  const p = P();
+  ctx.strokeStyle = "#ffd400"; ctx.lineWidth = 3;
+  for (const r of [p.zmin, p.zmax]) {
+    ctx.beginPath(); let first = true;
+    for (let X = -60; X <= 60; X += 1) {
+      const q = S.g.toImage(X, r); if (!q) { first = true; continue; }
+      first ? ctx.moveTo(q[0], q[1]) : ctx.lineTo(q[0], q[1]); first = false;
+    }
+    ctx.stroke();
+  }
+}
+function box(x, y, w, h, col, label, big, txt) {
+  ctx.strokeStyle = col; ctx.lineWidth = big ? 6 : 3; ctx.strokeRect(x, y, w, h);
+  ctx.font = `bold ${big ? 40 : 24}px system-ui`;
+  const tw = ctx.measureText(label).width, lh = big ? 46 : 30, ty = Math.max(lh, y);
+  ctx.fillStyle = col; ctx.fillRect(x, ty - lh, tw + 14, lh);
+  ctx.fillStyle = txt; ctx.fillText(label, x + 7, ty - 5);
+}
+function draw() {
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  drawZone();
+  const lim = P().limit, now = performance.now() / 1000;
+  ctx.textBaseline = "bottom";
+  for (const [id, tr] of S.tracks) {
+    if (tr.miss) continue;
+    const [x, y, w, h] = tr.box;
+    if (tr.final > 0 && now - tr.finalAt < SHOW_FINAL_S) {          // kesin hiz, sabit
+      const over = tr.final > lim;
+      box(x, y, w, h, over ? "#ff3b3b" : "#2fd27a", `${tr.final.toFixed(0)} km/h${over ? " !" : ""}`, true, over ? "#fff" : "#000");
+    } else if (tr.final == null && tr.inZone && tr.moved) {         // bolgede, olculuyor
+      box(x, y, w, h, "#ffd400", `#${id} ölçülüyor…`, false, "#000");
+    }                                                               // digerleri: cizilmez
+  }
+}
+
+// ---------- ana dongu
+let last = performance.now(), fpsN = 0;
+async function loop() {
+  const t = performance.now() / 1000;                     // karenin yakalandigi an
+  const preds = await S.net.detect(vid, 20, 0.35);
+  track(preds.filter(p => VEH.has(p.class)), t);
+  draw();
+  if (++fpsN % 10 === 0) {
+    const now = performance.now();
+    const meas = [...S.tracks.values()].filter(tr => tr.final == null && tr.inZone && tr.moved).length;
+    $("fps").textContent = `${(10000 / (now - last)).toFixed(1)} kare/sn işleniyor · ${meas} araç ölçülüyor`;
+    last = now;
+  }
+  requestAnimationFrame(loop);
+}
+}
+</script>
+</body>
+</html>
