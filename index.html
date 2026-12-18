@@ -41,15 +41,16 @@ th,td{text-align:right;padding:6px 8px;border-bottom:1px solid var(--line)}th:fi
   <div id="setup">
     <h2>1. Ayarlar</h2>
     <div class="grid">
-      <label>Lensin yerden yüksekliği (m)<input id="h" type="number" step="0.05" value="2.0"></label>
+      <label>Lensin yerden yüksekliği (m)<input id="h" type="number" step="0.05" value="1.5"></label>
       <label>Yatay görüş açısı (°)<input id="fov" type="number" step="0.5" value="65"></label>
       <label>Hız sınırı (km/sa)<input id="limit" type="number" step="5" value="90"></label>
-      <label>Ölçüm: en yakın (m)<input id="zmin" type="number" step="1" value="5"></label>
-      <label>Ölçüm: en uzak (m)<input id="zmax" type="number" step="1" value="25"></label>
+      <label>Ölçüm: en yakın (m)<input id="zmin" type="number" step="1" value="4"></label>
+      <label>Ölçüm: en uzak (m)<input id="zmax" type="number" step="1" value="18"></label>
       <label>Eğim (°) – sadece sensör yoksa<input id="pitch" type="number" step="0.1" value="0"></label>
     </div>
     <p class="mut">Görüş açısı: camera.json'daki <code>hfov_deg</code> değerini yaz (iPhone 12 ana kamera için yaklaşık 65°).
-      Telefonu <b>yatay</b> tut ve tripoda sabitle.</p>
+      Telefonu <b>yatay</b> tut ve tripoda sabitle.
+      1.5 m yükseklikte uzak mesafe hassasiyeti düşer: ölçüm bölgesini 4–18 m arasında tut.</p>
     <div class="row"><button id="start">📷 Kamerayı ve sensörü aç</button></div>
   </div>
 
@@ -153,7 +154,11 @@ const VEH = new Set(["car", "truck", "bus", "motorcycle"]);
 const S = { acc: [], down: null, locked: false, running: false, net: null, g: null, tracks: new Map(),
             nextId: 1, done: [], heights: [], frames: 0, t0: 0 };
 
-// ayarlari hatirla
+// ayarlari hatirla (surum degisince eski kayitlari sifirla -> yeni varsayilanlar gecerli olsun)
+const SETTINGS_VERSION = "2-h1.5";
+try { if (localStorage.getItem("radar_ver") !== SETTINGS_VERSION) {
+  for (const k of ["h", "fov", "limit", "zmin", "zmax", "pitch"]) localStorage.removeItem("radar_" + k);
+  localStorage.setItem("radar_ver", SETTINGS_VERSION); } } catch (e) {}
 for (const k of ["h", "fov", "limit", "zmin", "zmax", "pitch"]) {
   try { const v = localStorage.getItem("radar_" + k); if (v) $(k).value = v; } catch (e) {}
   $(k).addEventListener("change", () => { try { localStorage.setItem("radar_" + k, $(k).value); } catch (e) {} });
