@@ -45,12 +45,12 @@ th,td{text-align:right;padding:6px 8px;border-bottom:1px solid var(--line)}th:fi
       <label>Yatay görüş açısı (°)<input id="fov" type="number" step="0.5" value="65"></label>
       <label>Hız sınırı (km/sa)<input id="limit" type="number" step="5" value="90"></label>
       <label>Ölçüm: en yakın (m)<input id="zmin" type="number" step="1" value="4"></label>
-      <label>Ölçüm: en uzak (m)<input id="zmax" type="number" step="1" value="18"></label>
+      <label>Ölçüm: en uzak (m)<input id="zmax" type="number" step="1" value="12"></label>
       <label>Eğim (°) – sadece sensör yoksa<input id="pitch" type="number" step="0.1" value="0"></label>
     </div>
     <p class="mut">Görüş açısı: camera.json'daki <code>hfov_deg</code> değerini yaz (iPhone 12 ana kamera için yaklaşık 65°).
       Telefonu <b>yatay</b> tut ve tripoda sabitle.
-      1.5 m yükseklikte uzak mesafe hassasiyeti düşer: ölçüm bölgesini 4–18 m arasında tut.</p>
+      1.5 m yükseklikte uzak mesafe hassasiyeti düşer: ölçüm bölgesini 4–12 m arasında tut. Kamerayı yolun yanına koy, trafiğe çapraz (30–45°) baksın ve hafif aşağı eğilsin.</p>
     <div class="row"><button id="start">📷 Kamerayı ve sensörü aç</button></div>
   </div>
 
@@ -91,12 +91,14 @@ const Geo = (() => {
   const norm = a => { const n = Math.hypot(...a); return mul(a, 1/n); };
 
   // Cihaz ivmesi (accelerationIncludingGravity) + ekran yonu -> kamera koordinatinda asagi yonu
-  function camDown(ax, ay, az, angleDeg) {
+  // ios=true: iOS ivmeyi yercekimi yonunde verir (dik telefon: y = -9.8). Android/spec ters isaretli.
+  // Isaret SABIT olmali: telefon yan yatikken (yana yatma ~90 derece) tahmin etmeye calismak
+  // ornekleri rastgele ters cevirip egimi bozuyordu.
+  function camDown(ax, ay, az, angleDeg, ios) {
     const a = angleDeg * Math.PI / 180, c = Math.cos(a), s = Math.sin(a);
     const xs = ax*c - ay*s, ys = ax*s + ay*c;            // ekran eksenleri (sag, yukari)
     let v = norm([xs, -ys, -az]);                         // kamera: x sag, y asagi, z arka kameranin baktigi yon
-    if (v[1] < 0) v = mul(v, -1);                         // isaret farki (iOS/Android) -> goruntu asagisi = yercekimi
-    return v;
+    return ios ? v : mul(v, -1);
   }
   function angles(d) {                                     // derece: egim (asagi +), yana yatma
     return { pitch: Math.asin(Math.max(-1, Math.min(1, d[2]))) * 180/Math.PI,
@@ -150,12 +152,15 @@ if (typeof module !== "undefined") module.exports = Geo;
 {
 const $ = id => document.getElementById(id);
 const vid = $("vid"), cv = $("cv"), ctx = cv.getContext("2d");
+const oc = document.createElement("canvas"), octx = oc.getContext("2d");   // dondurulmus tespit karesi
 const VEH = new Set(["car", "truck", "bus", "motorcycle"]);
+// iOS yercekimini "asagi" yonunde verir, Android/spec tersini: isaret platforma gore SABIT
+const IOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 const S = { acc: [], down: null, locked: false, running: false, net: null, g: null, tracks: new Map(),
-            nextId: 1, done: [], heights: [], frames: 0, t0: 0 };
+            nextId: 1, done: [], heights: [], rotK: 0, DW: 0, DH: 0, pixMin: 30 };
 
 // ayarlari hatirla (surum degisince eski kayitlari sifirla -> yeni varsayilanlar gecerli olsun)
-const SETTINGS_VERSION = "2-h1.5";
+const SETTINGS_VERSION = "3-h1.5-z12";
 try { if (localStorage.getItem("radar_ver") !== SETTINGS_VERSION) {
   for (const k of ["h", "fov", "limit", "zmin", "zmax", "pitch"]) localStorage.removeItem("radar_" + k);
   localStorage.setItem("radar_ver", SETTINGS_VERSION); } } catch (e) {}
@@ -173,15 +178,18 @@ function onMotion(e) {
   const g = e.accelerationIncludingGravity;
   if (!g || g.x == null) return;
   const ang = (screen.orientation && screen.orientation.angle != null) ? screen.orientation.angle : (window.orientation || 0);
-  S.acc.push(Geo.camDown(g.x, g.y, g.z, ang));
+  S.acc.push(Geo.camDown(g.x, g.y, g.z, ang, IOS));
   if (S.acc.length > 90) S.acc.shift();                   // ~1.5 sn ortalama
   if (!S.locked) {
     const m = [0, 1, 2].map(i => S.acc.reduce((a, v) => a + v[i], 0) / S.acc.length);
     const n = Math.hypot(...m); S.down = m.map(x => x / n);
     const a = Geo.angles(S.down);
     const steady = S.acc.length > 30 && Math.max(...S.acc.map(v => Math.hypot(v[0]-S.down[0], v[1]-S.down[1], v[2]-S.down[2]))) < 0.01;
+    const side = Math.abs(a.roll) > 45;
     $("level").innerHTML = `Eğim <b>${a.pitch.toFixed(1)}°</b> · yana yatma <b class="${Math.abs(a.roll) < 2 ? "good" : "warn"}">${a.roll.toFixed(1)}°</b> · ` +
-      (steady ? '<span class="good">sabit ✔</span>' : '<span class="warn">telefon oynuyor…</span>');
+      (steady ? '<span class="good">sabit ✔</span>' : '<span class="warn">telefon oynuyor…</span>') +
+      (side ? '<br><span class="warn">Görüntü yan yatmış: ekran döndürme kilidini kapat. (Site yine de düzeltir ama ekran yan görünür.)</span>' : "") +
+      (a.pitch < 2 ? '<br><span class="warn">Kamera neredeyse yatay: biraz yola doğru eğ (5–12°).</span>' : "");
   }
 }
 
@@ -211,25 +219,74 @@ $("start").onclick = async () => {
 
 function sizeStage() {
   const w = vid.videoWidth || 1280, h = vid.videoHeight || 720;
+  const changed = cv.width !== w || cv.height !== h;
   $("stage").style.aspectRatio = `${w} / ${h}`;
   cv.width = w; cv.height = h;
+  if (changed && S.locked) unlock("Ekran yönü değişti: eğimi tekrar kilitle.");
 }
 vid.addEventListener("resize", sizeStage);
 window.addEventListener("orientationchange", () => setTimeout(sizeStage, 500));
+
+function unlock(msg) {
+  S.locked = false; S.running = false; S.g = null; S.tracks.clear();
+  $("lock").disabled = false; $("pause").disabled = true; say(msg);
+}
+
+// ---------- dondurme: yercekimi goruntude asagi bakacak sekilde 90'in kati kadar
+function setRotation(roll) {
+  S.rotK = ((Math.round(roll / 90) % 4) + 4) % 4;
+  const W = cv.width, H = cv.height, odd = S.rotK % 2 === 1;
+  S.DW = odd ? H : W; S.DH = odd ? W : H;
+  oc.width = S.DW; oc.height = S.DH;
+  const a = S.rotK * Math.PI / 2;
+  S.cos = Math.cos(a); S.sin = Math.sin(a);
+  S.pixMin = Math.max(20, 0.025 * Math.hypot(S.DW, S.DH));   // hareket esigi (piksel)
+}
+function detFrame() {
+  if (S.rotK === 0) return vid;
+  octx.setTransform(1, 0, 0, 1, 0, 0);
+  octx.translate(S.DW / 2, S.DH / 2);
+  octx.rotate(S.rotK * Math.PI / 2);
+  octx.drawImage(vid, -cv.width / 2, -cv.height / 2, cv.width, cv.height);
+  return oc;
+}
+function toOrig(x, y) {                                    // tespit karesi -> kamera goruntusu
+  if (S.rotK === 0) return [x, y];
+  const dx = x - S.DW / 2, dy = y - S.DH / 2;
+  return [dx * S.cos + dy * S.sin + cv.width / 2, -dx * S.sin + dy * S.cos + cv.height / 2];
+}
+function origBox(b) {
+  const c = [toOrig(b[0], b[1]), toOrig(b[0] + b[2], b[1] + b[3])];
+  const x = Math.min(c[0][0], c[1][0]), y = Math.min(c[0][1], c[1][1]);
+  return [x, y, Math.abs(c[1][0] - c[0][0]), Math.abs(c[1][1] - c[0][1])];
+}
+
+// ---------- olcum hassasiyeti: en uzak mesafede 1 piksel kac cm?
+function cmPerPixel(Z) {
+  const a = S.g.toImage(0, Z), b = S.g.toImage(0, Z + 0.5);
+  if (!a || !b) return Infinity;
+  return 50 / Math.max(1e-6, Math.hypot(b[0] - a[0], b[1] - a[1]));
+}
 
 $("lock").onclick = () => {
   if (!sensorOk || !S.down) {                               // sensor yoksa: elle egim, yana yatma 0
     const r = P().pitch * Math.PI / 180;
     S.down = [0, Math.cos(r), Math.sin(r)];
-    if (sensorOk) say("Sensör verisi gelmedi; elle girilen eğim kullanıldı. (iPhone: Ayarlar → Safari → Hareket ve Yön Erişimi)");
+    if (sensorOk) say("Sensör verisi gelmedi; elle girilen eğim kullanıldı.");
   }
   S.locked = true;
   const p = P(), W = cv.width, H = cv.height;
-  const f = (Math.max(W, H) / 2) / Math.tan(p.fov * Math.PI / 360);   // yatay gorus acisi uzun kenara gore
+  const f = (Math.max(W, H) / 2) / Math.tan(p.fov * Math.PI / 360);   // gorus acisi uzun kenara gore
   S.g = Geo.model(S.down, p.h, f, W / 2, H / 2);
   const a = Geo.angles(S.down);
-  $("level").innerHTML = `🔒 Eğim <b>${a.pitch.toFixed(2)}°</b> · yana yatma <b>${a.roll.toFixed(2)}°</b> · f ${f.toFixed(0)} px`;
-  S.running = true; S.t0 = performance.now();
+  setRotation(a.roll);
+  const cpp = cmPerPixel(p.zmax);
+  let zOk = p.zmin; while (zOk < 60 && cmPerPixel(zOk + 0.5) <= 10) zOk += 0.5;
+  const prec = cpp <= 12 ? `<span class="good">en uzakta 1 px ≈ ${cpp.toFixed(0)} cm ✔</span>`
+    : `<span class="bad">en uzakta 1 px ≈ ${cpp.toFixed(0)} cm — çok kaba! "En uzak"ı ${zOk.toFixed(0)} m yap</span>`;
+  $("level").innerHTML = `🔒 Eğim <b>${a.pitch.toFixed(2)}°</b> · yana yatma <b>${a.roll.toFixed(2)}°</b> · f ${f.toFixed(0)} px` +
+    (S.rotK ? ` · görüntü ${S.rotK * 90}° döndürülerek işleniyor` : "") + `<br>${prec}`;
+  S.running = true; S.tracks.clear();
   $("lock").disabled = true; $("pause").disabled = false;
   say("Ölçüm başladı. Araç sarı çizgiler arasından geçince hızı, çıkışta bir kez hesaplanır.");
 };
@@ -248,32 +305,45 @@ $("csv").onclick = () => {
 const SHOW_FINAL_S = 3;     // kesinlesen hiz kutuda kac saniye kalsin
 const MIN_DIST_M = 3;       // olcum icin bolgede en az bu kadar yol gitmeli
 const MOVE_M = 0.8;         // bundan az yer degistiren arac "hareketsiz" sayilir (park)
+const MIN_KMH = 5;          // bunun altindaki "hizlar" titreme kabul edilir
+
+function match(dets) {
+  const pairs = [], assigned = new Map(), used = new Set();
+  for (const [id, tr] of S.tracks) dets.forEach((d, j) => {
+    const o = Geo.iou(tr.box, d.bbox);
+    if (o > 0.2) { pairs.push([o + 1, id, j]); return; }   // once ortusme
+    const [x, y, w, h] = tr.box, [X, Y, Wd, Hd] = d.bbox;   // sonra merkez yakinligi (kucuk kutular)
+    const dc = Math.hypot(x + w/2 - X - Wd/2, y + h/2 - Y - Hd/2);
+    if (dc < 0.7 * Math.max(w, h) && Math.abs(Math.log((Wd*Hd + 1) / (w*h + 1))) < 0.7) pairs.push([1 - dc / (0.7 * Math.max(w, h)), id, j]);
+  });
+  pairs.sort((a, b) => b[0] - a[0]);
+  for (const [, id, j] of pairs) if (!assigned.has(id) && !used.has(j)) { assigned.set(id, j); used.add(j); }
+  return { assigned, used };
+}
 
 function track(dets, t) {
-  const used = new Set(), p = P(), W = cv.width, H = cv.height;
-  const pairs = [];
-  for (const [id, tr] of S.tracks) dets.forEach((d, j) => { const o = Geo.iou(tr.box, d.bbox); if (o > 0.2) pairs.push([o, id, j]); });
-  pairs.sort((a, b) => b[0] - a[0]);
-  const assigned = new Map();
-  for (const [o, id, j] of pairs) if (!assigned.has(id) && !used.has(j)) { assigned.set(id, j); used.add(j); }
-  dets.forEach((d, j) => { if (!used.has(j)) { S.tracks.set(S.nextId, { box: d.bbox, s: [], miss: 0, h: [], out: 0 }); assigned.set(S.nextId++, j); } });
+  const p = P(), W = S.DW, H = S.DH;
+  const { assigned, used } = match(dets);
+  dets.forEach((d, j) => { if (!used.has(j)) { S.tracks.set(S.nextId, { box: d.bbox, s: [], px: [], miss: 0, h: [], out: 0 }); assigned.set(S.nextId++, j); } });
   for (const [id, tr] of S.tracks) {
     if (!assigned.has(id)) {                               // arac kayboldu
       if (++tr.miss > 8) { if (tr.final == null) finalize(id, tr, t); S.tracks.delete(id); }
       continue;
     }
-    const d = dets[assigned.get(id)]; tr.box = d.bbox; tr.miss = 0;
-    const [x, y, w, h] = d.bbox, foot = [x + w/2, y + h];
+    const d = dets[assigned.get(id)]; tr.box = d.bbox; tr.obox = origBox(d.bbox); tr.miss = 0;
+    const [x, y, w, h] = d.bbox, footD = [x + w/2, y + h];          // tespit karesinde (yercekimi asagi)
+    const foot = toOrig(...footD), top = toOrig(x + w/2, y);        // kamera goruntusunde
     const edge = x < 3 || y < 3 || x + w > W - 3 || y + h > H - 3;
     const gp = S.g && !edge ? S.g.toGround(foot[0], foot[1]) : null;
     tr.inZone = !!gp && gp[1] >= p.zmin && gp[1] <= p.zmax;
     if (!S.running || tr.final != null) continue;          // bu arac zaten olculdu
     if (tr.inZone) {
       tr.out = 0;
-      tr.s.push([t, gp[0], gp[1]]);
-      const hh = S.g.objHeight(foot, [x + w/2, y]); if (isFinite(hh) && hh > 0) tr.h.push(hh);
-      const a = tr.s[0];
-      tr.moved = Math.hypot(gp[0] - a[1], gp[1] - a[2]) > MOVE_M;
+      tr.s.push([t, gp[0], gp[1]]); tr.px.push(footD);
+      const hh = S.g.objHeight(foot, top); if (isFinite(hh) && hh > 0) tr.h.push(hh);
+      const a = tr.s[0], q = tr.px[0];
+      tr.moved = Math.hypot(gp[0] - a[1], gp[1] - a[2]) > MOVE_M &&       // hem metrede
+                 Math.hypot(footD[0] - q[0], footD[1] - q[1]) > S.pixMin;  // hem pikselde hareket
     } else if (tr.s.length && ++tr.out >= 2) {             // bolgeden cikti -> TEK olcum
       finalize(id, tr, t);
     }
@@ -281,10 +351,12 @@ function track(dets, t) {
 }
 function finalize(id, tr, t) {
   const s = tr.s, a = s[0], b = s[s.length - 1];
-  const dist = s.length ? Math.hypot(b[1] - a[1], b[2] - a[2]) : 0;
-  const dur = s.length ? b[0] - a[0] : 0;
-  if (s.length < 6 || dist < MIN_DIST_M || dur < 0.25) { tr.final = -1; return; }   // gecersiz / park
+  if (s.length < 6) { tr.final = -1; return; }
+  const dist = Math.hypot(b[1] - a[1], b[2] - a[2]), dur = b[0] - a[0];
+  const pa = tr.px[0], pb = tr.px[tr.px.length - 1], pix = Math.hypot(pb[0] - pa[0], pb[1] - pa[1]);
   const v = Geo.fitSpeed(s) * 3.6;                         // bolgedeki TUM noktalar -> tek hiz
+  // park/titreme eleme: metrede, pikselde ve hizda gercek hareket sart
+  if (dist < MIN_DIST_M || dur < 0.25 || pix < 2 * S.pixMin || v < MIN_KMH) { tr.final = -1; return; }
   tr.final = v; tr.finalAt = t;
   S.done.unshift({ id, v, dist, clock: new Date().toLocaleTimeString("tr-TR") });
   if (tr.h.length >= 3) S.heights.push(tr.h.sort((p, q) => p - q)[tr.h.length >> 1]);
@@ -330,8 +402,8 @@ function draw() {
   const lim = P().limit, now = performance.now() / 1000;
   ctx.textBaseline = "bottom";
   for (const [id, tr] of S.tracks) {
-    if (tr.miss) continue;
-    const [x, y, w, h] = tr.box;
+    if (tr.miss || !tr.obox) continue;
+    const [x, y, w, h] = tr.obox;
     if (tr.final > 0 && now - tr.finalAt < SHOW_FINAL_S) {          // kesin hiz, sabit
       const over = tr.final > lim;
       box(x, y, w, h, over ? "#ff3b3b" : "#2fd27a", `${tr.final.toFixed(0)} km/h${over ? " !" : ""}`, true, over ? "#fff" : "#000");
@@ -344,9 +416,10 @@ function draw() {
 // ---------- ana dongu
 let last = performance.now(), fpsN = 0;
 async function loop() {
+  if (!S.locked) { S.rotK = 0; S.DW = cv.width; S.DH = cv.height; }
   const t = performance.now() / 1000;                     // karenin yakalandigi an
-  const preds = await S.net.detect(vid, 20, 0.35);
-  track(preds.filter(p => VEH.has(p.class)), t);
+  const preds = S.locked ? await S.net.detect(detFrame(), 20, 0.35) : [];
+  if (S.locked) track(preds.filter(p => VEH.has(p.class)), t);
   draw();
   if (++fpsN % 10 === 0) {
     const now = performance.now();
